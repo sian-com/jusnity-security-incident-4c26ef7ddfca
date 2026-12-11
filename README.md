@@ -54,7 +54,7 @@
 - **OS / シェル**：macOS / Linux（Windows の場合は WSL2）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`
-- **ポート変更**：環境変数 `LAB_PORT`（既定 `23600`）と `LAB_DIRECT_PORT`（既定 `23601`、`main` だけで使う）で変えられます。保守キーは `LAB_MAINT_KEY`（既定はデモ値）で変えられます。どれも `.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に渡してください。
+- **ポート変更**：環境変数 `LAB_PORT`（既定 `23600`）と `LAB_DIRECT_PORT`（既定 `23601`、`main` の直通ポート指定および `solution` の `verify_fixed.sh` での閉鎖確認で使う）で変えられます。保守キーは `LAB_MAINT_KEY`（既定はデモ値）で変えられます。どれも `.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に渡してください。
 
 ## 演習の手順
 
