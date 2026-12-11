@@ -1,4 +1,11 @@
-name: jusnity-lab-d148-main
+name: jusnity-lab-d148-solution
+
+networks:
+  # 入口（edge）だけがつながる外向きのネットワーク
+  edge_net: {}
+  # 業務サーバーと DB だけのネットワーク。internal: true で外への経路を持たない
+  core_net:
+    internal: true
 
 services:
   db:
@@ -9,6 +16,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - core_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d lab_ticketing"]
       interval: 2s
@@ -23,20 +32,27 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # 直通ポートは出さない（入口 edge を通る経路だけにする）
+    networks:
+      - core_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 2s
       timeout: 3s
       retries: 20
-    # 業務サーバー（発券システム役）の待ち受けが、外部アクセス用の入口を通らずにホスト側へ直接開いている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23601}:8000"
 
   edge:
-    # 外部アクセス用の入口（ルーター役）。設定は edge/nginx.conf
+    # 外部アクセス用の入口（ルーター役）。業務に要るパスだけを転送する
     image: nginx:1.27-alpine
     volumes:
       - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - edge_net
+      - core_net
     depends_on:
       app:
         condition: service_healthy

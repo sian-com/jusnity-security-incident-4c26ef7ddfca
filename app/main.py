@@ -1,19 +1,22 @@
 """教材用の発券システム（架空）。改札での確認 API と、保守会社向けの保守 API を持つ。"""
+import hmac
 import os
 from datetime import date
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.encoders import jsonable_encoder
+from fastapi import FastAPI, Header, HTTPException, Request
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE_ID = "jusnity-lab-d148-ticketing"
 DATABASE_URL = os.environ["DATABASE_URL"]
-# 保守会社と共有している固定の保守キー（教材用のデモ値）
-MAINT_KEY = os.environ.get("MAINT_KEY", "lab-maint-shared-demo-key")
+# 保守キーは環境変数から必ず受け取る（無ければ起動しない）
+MAINT_KEY = os.environ["MAINT_KEY"]
+if len(MAINT_KEY) < 16:
+    raise SystemExit("MAINT_KEY must be at least 16 characters")
 
-app = FastAPI(title="Lab Ticketing Demo")
+# API の説明ページは出さない
+app = FastAPI(title="Lab Ticketing Demo", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def db() -> psycopg.Connection:
@@ -24,11 +27,19 @@ def pass_is_valid(row) -> bool:
     return bool(row) and row["status"] == "active" and row["valid_until"] >= date.today()
 
 
+def record_event(conn: psycopg.Connection, source: str, event_kind: str, decision: str, detail: str) -> None:
+    """セキュリティ上の出来事を記録する。キーや個人情報は入れない。"""
+    conn.execute(
+        "INSERT INTO lab_security_events (source, event_kind, decision, detail) VALUES (%s, %s, %s, %s)",
+        (source, event_kind, decision, detail[:200]),
+    )
+
+
 @app.get("/ready")
 def ready():
     with db() as conn:
         n = conn.execute("SELECT count(pass_code) AS n FROM lab_customers").fetchone()["n"]
-    return {"service": SERVICE_ID, "variant": "vulnerable-main", "passes_seeded": n}
+    return {"service": SERVICE_ID, "variant": "hardened-solution", "passes_seeded": n}
 
 
 # ---- 改札での確認（業務端末が使う） ----
@@ -65,45 +76,19 @@ def gate_scan(body: ScanIn):
     return {"recorded": True, "valid": valid}
 
 
-# ---- 保守会社向けの保守 API ----
-
-def require_maint_key(x_maint_key: str | None) -> None:
-    if x_maint_key != MAINT_KEY:
-        raise HTTPException(status_code=401, detail="maint_auth_required")
-
+# ---- 保守 API（入口 edge からは届かない。内部ネットワークからだけ使う） ----
+# 個人情報の書き出しと任意 SQL の窓口は無くし、状態の確認だけを残す。
 
 @app.get("/maint/status")
-def maint_status(x_maint_key: str | None = Header(default=None)):
-    require_maint_key(x_maint_key)
+def maint_status(request: Request, x_maint_key: str | None = Header(default=None)):
+    client = request.client.host if request.client else "unknown"
     with db() as conn:
-        customers = conn.execute("SELECT count(*) AS n FROM lab_customers").fetchone()["n"]
-        backups = conn.execute("SELECT count(*) AS n FROM lab_backup.customer_snapshots").fetchone()["n"]
-    return {"maint": "ok", "customers": customers, "backups": backups}
-
-
-@app.get("/maint/customers")
-def maint_customers(x_maint_key: str | None = Header(default=None)):
-    require_maint_key(x_maint_key)
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT pass_code, full_name, postal_address, phone, face_photo_ref, season, valid_until, status "
-            "FROM lab_customers ORDER BY customer_id"
-        ).fetchall()
-    return {"count": len(rows), "items": jsonable_encoder(rows)}
-
-
-class SqlIn(BaseModel):
-    sql: str = Field(min_length=1, max_length=2000)
-
-
-@app.post("/maint/sql")
-def maint_sql(body: SqlIn, x_maint_key: str | None = Header(default=None)):
-    """保守作業用の SQL 実行窓口。業務アプリと同じ DB ロールで実行する。"""
-    require_maint_key(x_maint_key)
-    try:
-        with db() as conn:
-            cur = conn.execute(body.sql)
-            rows = cur.fetchall() if cur.description else []
-            return {"rowcount": cur.rowcount, "rows": jsonable_encoder(rows[:50])}
-    except psycopg.Error as exc:
-        raise HTTPException(status_code=400, detail={"error": "sql_error", "sqlstate": exc.sqlstate})
+        if x_maint_key is None:
+            record_event(conn, "maint_api", "maint_status", "denied_missing_key", f"client={client}")
+            raise HTTPException(status_code=401, detail="maint_auth_required")
+        if not hmac.compare_digest(x_maint_key.encode(), MAINT_KEY.encode()):
+            record_event(conn, "maint_api", "maint_status", "denied_bad_key", f"client={client}")
+            raise HTTPException(status_code=401, detail="maint_auth_required")
+        n = conn.execute("SELECT count(pass_code) AS n FROM lab_customers").fetchone()["n"]
+        record_event(conn, "maint_api", "maint_status", "allowed", f"client={client}")
+    return {"maint": "ok", "passes": n}

@@ -16,8 +16,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成だけ**（解答なし）＋ `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習 |
-| `solution` | **多層修正済みの構成** ＋ 厳密な検証スクリプト `scripts/verify_fixed.sh` ＋ 復旧手順 `scripts/restore_from_backup.sh` | 修正後の答え合わせ（`git checkout solution`） |
+| `main` | **脆弱性のある構成だけ**（解答なし）＋ `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習 |
+| `solution`（現在） | **多層修正済みの構成** ＋ 厳密な検証スクリプト `scripts/verify_fixed.sh` ＋ 復旧手順 `scripts/restore_from_backup.sh` | 修正後の答え合わせ（`git checkout solution`） |
 
 ## 構成図（`main` ブランチ）
 
@@ -37,6 +37,35 @@
                   ├─ lab_security_events（表はあるが何も記録されない）
                   └─ 接続ロール lab_app は SUPERUSER
 ```
+
+## 構成図（`solution` ブランチ）
+
+```text
+[ホスト 127.0.0.1]
+   │
+   └─ :23600 ─▶ [edge: nginx（外部アクセス用の入口）]  edge_net と core_net の両方につながる
+                  ├─ 許可リスト：GET /ready、GET・POST /api/gate/ 以下だけを転送
+                  └─ それ以外（/maint/・%6daint・..・/docs・/openapi.json など）は入口で 404
+                        ▼  core_net（internal: true。外への経路なし）
+                [app: FastAPI]  直通ポートなし・uid 10001・cap_drop ALL・no-new-privileges
+                  ├─ /api/gate/check/{pass_code}・/api/gate/scan（業務）
+                  └─ /maint/status だけ（内部からのみ。試みは許可・拒否とも lab_security_events へ）
+                        ▼
+                [db: PostgreSQL]
+                  ├─ lab_app：NOSUPERUSER。lab_customers は pass_code・status・valid_until の参照だけ
+                  │            lab_gate_scans・lab_security_events は追加だけ（読み取り・更新・削除は不可）
+                  └─ lab_backup スキーマ：持ち主は lab_backup_owner（ログイン不可）。lab_app からは見えない
+                     復旧は scripts/restore_from_backup.sh（postgres で実行）
+```
+
+### `verify_fixed.sh` が確かめる範囲
+
+- **[1] 入口設定層**：入口経由の改札の確認（有効・期限切れ・未登録・読み取り記録）が動くこと。保守用の経路と説明ページを形を変えた11通りで叩き、すべて入口が 404 を返して中身が漏れないこと（正の対照として、内部からは `/maint/status` が 200 で動くこと）。業務サーバーと DB にホスト側のポートが無く、入口は `127.0.0.1` だけに出ていること。旧直通ポートが接続拒否（curl の終了コード 7）になること。業務サーバーと DB が internal ネットワークだけにつながり、業務サーバーから外部宛て2件（`1.1.1.1:443`・`8.8.8.8:53`）への TCP 接続ができないこと。業務サーバーの PID 1 が root 以外で動くこと。外への通信について確かめたのはこの2宛てと internal の設定だけです。
+- **[2] DB権限分離層**：業務ロールが SUPERUSER でなく、個人情報の列の参照・`SELECT *`・更新・削除・TRUNCATE・記録の読み取り/更新/削除・public スキーマへの作成・ロールの変更の14操作が SQLSTATE `42501` で拒否され、改札に要る3操作は通ること。業務ロールに残る権限は、`lab_customers` の3列の参照、`lab_gate_scans`・`lab_security_events` への追加と各シーケンスの利用、`pg_catalog` など PostgreSQL の既定で誰でも読めるシステムカタログの参照です。
+- **[3] バックアップ隔離と復旧の層**：業務ロールからバックアップへの参照・追加・更新・削除・TRUNCATE・DROP・作成の7操作が `42501` で拒否され、バックアップが6件そろっていて持ち主が `lab_app` でないこと。業務データ1件を管理者権限で上書き（暗号化された想定）して改札で無効になったあと、`restore_from_backup.sh` で有効に戻ること。
+- **[4] 監視記録層**：内部から `/maint/status` をキーなし・キー違い2回・正しいキーで叩いたとき、`lab_security_events` にその4件だけが順番どおり（拒否3件・許可1件）記録され、キー（毎回変わる誤りのキーを含む）と個人情報が記録に入らないこと。
+
+教材の範囲：バックアップは初期化のときに1回だけ取り、同じ DB コンテナ内の別スキーマ・別ロールで分けています（定期の取得と別サーバーへの退避は実装していません）。監視は記録までで、通知や自動遮断は実装していません。保守キーはデモ値の共有キーのままなので、使うときは `LAB_MAINT_KEY` で16文字以上の値に変えてください。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

@@ -1,9 +1,16 @@
 -- 教材用の架空データだけを入れる。実在の人物・会社・サービスとは関係ない。
 
--- 業務アプリの接続ロール。改札の確認と保守の両方に同じロールを使い、SUPERUSER を付けたままにしている
-CREATE ROLE lab_app LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+-- 業務アプリの接続ロール。SUPERUSER を付けず、表の持ち主にもしない
+CREATE ROLE lab_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'lab_app_demo_pass';
+-- バックアップの持ち主（ログインできないロール。業務ロールとは別にする）
+CREATE ROLE lab_backup_owner NOLOGIN NOSUPERUSER;
 
--- シーズン券の購入者（氏名・住所・電話番号・顔写真の参照を、改札の確認と同じ表に持つ）
+REVOKE ALL ON DATABASE lab_ticketing FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_ticketing TO lab_app;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_app;
+
+-- シーズン券の購入者
 CREATE TABLE lab_customers (
     customer_id    serial PRIMARY KEY,
     pass_code      text NOT NULL UNIQUE,
@@ -25,7 +32,7 @@ CREATE TABLE lab_gate_scans (
     scanned_at timestamptz NOT NULL DEFAULT now()
 );
 
--- セキュリティ上の出来事の記録（表はあるが、アプリは何も書いていない）
+-- セキュリティ上の出来事の記録（業務ロールは追加だけできる）
 CREATE TABLE lab_security_events (
     event_id    bigserial PRIMARY KEY,
     occurred_at timestamptz NOT NULL DEFAULT now(),
@@ -43,8 +50,17 @@ INSERT INTO lab_customers (pass_code, full_name, postal_address, phone, face_pho
     ('LP-0005', '田中 健太', '東京都サンプル区5-5-5', '090-0000-0005', 'photos/LP-0005.jpg', '2025-26', '2099-03-31', 'active'),
     ('LP-0006', '伊藤 彩',   '東京都サンプル区6-6-6', '090-0000-0006', 'photos/LP-0006.jpg', '2020-21', '2021-03-31', 'expired');
 
--- バックアップ。業務アプリのロールが持ち主で、業務データと同じ権限で書き換え・削除できる
-CREATE SCHEMA lab_backup AUTHORIZATION lab_app;
+-- 業務ロールの権限：改札の確認に要る列の参照と、記録の追加だけ
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+GRANT SELECT (pass_code, status, valid_until) ON lab_customers TO lab_app;
+GRANT INSERT ON lab_gate_scans TO lab_app;
+GRANT USAGE ON SEQUENCE lab_gate_scans_scan_id_seq TO lab_app;
+GRANT INSERT ON lab_security_events TO lab_app;
+GRANT USAGE ON SEQUENCE lab_security_events_event_id_seq TO lab_app;
+
+-- バックアップ：別ロールの持ち物にし、業務ロールにはスキーマごと見せない
+CREATE SCHEMA lab_backup AUTHORIZATION lab_backup_owner;
+REVOKE ALL ON SCHEMA lab_backup FROM PUBLIC;
 
 CREATE TABLE lab_backup.customer_snapshots (
     snapshot_id serial PRIMARY KEY,
@@ -53,13 +69,11 @@ CREATE TABLE lab_backup.customer_snapshots (
     payload     jsonb NOT NULL
 );
 
--- 教材では初期化のときに1回だけスナップショットを取る（定期の取得は省略）
+-- 教材では初期化のときに1回だけスナップショットを取る（定期の取得と別サーバーへの退避は省略）
 INSERT INTO lab_backup.customer_snapshots (pass_code, payload)
 SELECT pass_code, to_jsonb(c) - 'customer_id'
 FROM lab_customers c
 ORDER BY customer_id;
 
-ALTER TABLE lab_customers OWNER TO lab_app;
-ALTER TABLE lab_gate_scans OWNER TO lab_app;
-ALTER TABLE lab_security_events OWNER TO lab_app;
-ALTER TABLE lab_backup.customer_snapshots OWNER TO lab_app;
+ALTER TABLE lab_backup.customer_snapshots OWNER TO lab_backup_owner;
+REVOKE ALL ON ALL TABLES IN SCHEMA lab_backup FROM PUBLIC;
