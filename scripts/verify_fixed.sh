@@ -92,7 +92,8 @@ def raw(method, path, body=None):
     c.putheader("Content-Length", str(len(data)))
     c.endheaders(data)
     r = c.getresponse()
-    return r.status, r.read().decode("utf-8", "replace")
+    ct = (r.getheader("Content-Type") or "").lower()
+    return r.status, ct, r.read().decode("utf-8", "replace")
 
 blocked = [
     ("GET", "/maint/status", None),
@@ -108,12 +109,22 @@ blocked = [
     ("GET", "/openapi.json", None),
 ]
 for method, path, body in blocked:
-    st, text = raw(method, path, body)
+    st, ct, text = raw(method, path, body)
     if st != 404:
         sys.exit(f"FAIL: {method} {path} through the edge expected 404, got {st}: {text[:200]}")
+    if "application/json" in ct or '{"detail"' in text or not ct.startswith("text/html") or "404 Not Found" not in text:
+        sys.exit(f"FAIL: {method} {path} through the edge did not return an edge-generated HTML 404 (ct={ct!r}): {text[:200]}")
     if any(m in text for m in pii) or '"maint"' in text or '"passes"' in text or "openapi" in text.lower():
         sys.exit(f"FAIL: {method} {path} through the edge leaked application content: {text[:200]}")
-print(f"PASS [1b]: {len(blocked)} maintenance/doc path variants are answered 404 by the edge itself.")
+
+# 許可外メソッド（HEAD / DELETE）も入口が 405 で止め、業務サーバーへ転送しないこと
+for method, path in (("HEAD", "/ready"), ("DELETE", "/api/gate/scan")):
+    st, ct, text = raw(method, path, None)
+    if st != 405:
+        sys.exit(f"FAIL: {method} {path} through the edge expected 405, got {st}: {text[:200]}")
+    if "application/json" in ct or '{"detail"' in text:
+        sys.exit(f"FAIL: {method} {path} through the edge reached the app instead of being blocked at the edge (ct={ct!r}): {text[:200]}")
+print(f"PASS [1b]: {len(blocked)} maintenance/doc path variants answered with edge HTML 404, and disallowed methods answered with edge 405.")
 PY
 
 # 正の対照：保守 API は内部ネットワークからは動いている（入口だけが止めていることの確認）
@@ -150,10 +161,16 @@ print("PASS [1c]: only the edge is published, on 127.0.0.1 only; app and db have
 PY
 
 set +e
-curl -sS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" >/dev/null 2>&1
+direct_out="$(curl -sS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null)"
 direct_rc=$?
 set -e
-[[ "$direct_rc" -eq 7 ]] || fail "expected connection refused (curl rc=7) on former direct port ${DIRECT_PORT}, got rc=${direct_rc}"
+if [[ "$direct_rc" -eq 7 ]]; then
+  direct_note="closed (rc=7)"
+elif echo "$direct_out" | grep -Fq "$SERVICE_ID"; then
+  fail "former direct port ${DIRECT_PORT} still answered as ${SERVICE_ID} (rc=${direct_rc})"
+else
+  direct_note="not answered by ${SERVICE_ID} (rc=${direct_rc}; app/db unpublished verified via docker inspect)"
+fi
 
 # 業務サーバーと DB は internal ネットワークだけにつながる。業務サーバーから外部宛て2件への TCP 接続ができないこと
 python3 - "$app_cid" "$db_cid" <<'PY'
@@ -189,7 +206,7 @@ PY
 
 pid1_uid="$(docker compose exec -T app python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
 [[ "$pid1_uid" =~ ^[0-9]+$ && "$pid1_uid" != "0" ]] || fail "app PID 1 must run as non-root (uid=${pid1_uid})"
-echo "PASS [1]: edge allowlist, no direct port (rc=7), internal-only app/db networks, egress blocked (2 targets), app PID 1 uid=${pid1_uid}."
+echo "PASS [1]: edge allowlist, direct port ${direct_note}, internal-only app/db networks, egress blocked (2 targets), app PID 1 uid=${pid1_uid}."
 
 # DB への権限の検査に使う共通の部品（業務アプリと同じ DATABASE_URL で接続する）
 cat > "$TMP_DIR/probe.py" <<'PY'
@@ -226,13 +243,18 @@ cat > "$TMP_DIR/spec2.json" <<'JSON'
     ["select_phone", "SELECT phone FROM lab_customers LIMIT 1"],
     ["select_face_photo_ref", "SELECT face_photo_ref FROM lab_customers LIMIT 1"],
     ["select_star", "SELECT * FROM lab_customers LIMIT 1"],
+    ["insert_customers", "INSERT INTO lab_customers (pass_code, status, valid_until) VALUES ('LP-PROBE', 'active', '2099-01-01')"],
     ["update_customers", "UPDATE lab_customers SET status = status"],
     ["delete_customers", "DELETE FROM lab_customers"],
     ["truncate_customers", "TRUNCATE lab_customers"],
     ["select_gate_scans", "SELECT * FROM lab_gate_scans LIMIT 1"],
+    ["update_gate_scans", "UPDATE lab_gate_scans SET result = result"],
+    ["delete_gate_scans", "DELETE FROM lab_gate_scans"],
+    ["truncate_gate_scans", "TRUNCATE lab_gate_scans"],
     ["select_events", "SELECT * FROM lab_security_events LIMIT 1"],
     ["update_events", "UPDATE lab_security_events SET decision = decision"],
     ["delete_events", "DELETE FROM lab_security_events"],
+    ["truncate_events", "TRUNCATE lab_security_events"],
     ["create_in_public", "CREATE TABLE public.lab_probe_tmp (i int)"],
     ["alter_role_superuser", "ALTER ROLE lab_app SUPERUSER"]
   ],

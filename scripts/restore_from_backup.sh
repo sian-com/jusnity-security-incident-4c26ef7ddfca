@@ -8,6 +8,12 @@ cd "$(dirname "$0")/.."
 
 docker compose exec -T db psql -U postgres -d lab_ticketing -v ON_ERROR_STOP=1 -q <<'SQL'
 BEGIN;
+-- pass_code 自体が改変された行や不要な行もスナップショットに合わせるため削除する
+DELETE FROM lab_customers c
+WHERE NOT EXISTS (
+    SELECT 1 FROM lab_backup.customer_snapshots s WHERE s.pass_code = c.pass_code
+);
+
 UPDATE lab_customers c
 SET full_name      = s.payload->>'full_name',
     postal_address = s.payload->>'postal_address',
